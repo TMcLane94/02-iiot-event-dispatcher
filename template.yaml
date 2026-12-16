@@ -1,0 +1,120 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Smart Factory IIoT Event Dispatcher (EventBridge + SNS + SQS DLQ + Secrets Manager Lambda)
+
+Parameters:
+  SecretName:
+    Type: String
+    Default: smart-factory/alert-webhook
+    Description: Secrets Manager secret name holding WEBHOOK_URL
+
+Resources:
+  # 1. Custom EventBridge Event Bus
+  SmartFactoryBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: SmartFactoryBus
+
+  # 2. SQS Dead-Letter Queue for failed EventBridge target deliveries
+  EventBridgeDispatchDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: smart-factory-eventbridge-dlq
+      MessageRetentionPeriod: 1209600 # 14 days
+
+  # 3. SNS Topic for fan-out alerting
+  PlantFaultAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: smart-factory-fault-alerts
+
+  # Allow EventBridge to publish to the SNS Topic
+  PlantFaultAlertsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref PlantFaultAlertsTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref PlantFaultAlertsTopic
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt MachineThresholdBreachRule.Arn
+
+  # Allow EventBridge to send failed events to the SQS DLQ
+  EventBridgeDLQPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref EventBridgeDispatchDLQ
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt EventBridgeDispatchDLQ.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt MachineThresholdBreachRule.Arn
+
+  # 4. EventBridge Rule matching CRITICAL or HIGH MachineThresholdBreach events
+  MachineThresholdBreachRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: RouteCriticalAndHighBreaches
+      EventBusName: !Ref SmartFactoryBus
+      State: ENABLED
+      EventPattern:
+        detail-type:
+          - MachineThresholdBreach
+        detail:
+          severity:
+            - CRITICAL
+            - HIGH
+      Targets:
+        - Id: SendToFaultAlertsSNS
+          Arn: !Ref PlantFaultAlertsTopic
+          DeadLetterConfig:
+            Arn: !GetAtt EventBridgeDispatchDLQ.Arn
+
+  # 5. Python 3.12 Lambda Dispatcher subscribed to SNS
+  FaultAlertDispatcherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: dispatchPlantFaultAlert
+      Runtime: python3.12
+      Handler: dispatcher.lambda_handler
+      CodeUri: src/
+      Timeout: 15
+      Environment:
+        Variables:
+          SECRET_NAME: !Ref SecretName
+      Policies:
+        - Statement:
+            - Sid: ReadSmartFactoryWebhookSecret
+              Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${SecretName}-*"
+      Events:
+        FaultAlertSNSEvent:
+          Type: SNS
+          Properties:
+            Topic: !Ref PlantFaultAlertsTopic
+
+Outputs:
+  EventBusArn:
+    Description: ARN of the custom SmartFactoryBus EventBridge bus
+    Value: !GetAtt SmartFactoryBus.Arn
+  SNSTopicArn:
+    Description: ARN of the PlantFaultAlertsTopic SNS topic
+    Value: !Ref PlantFaultAlertsTopic
+  DLQUrl:
+    Description: URL of the EventBridge SQS Dead-Letter Queue
+    Value: !Ref EventBridgeDispatchDLQ
