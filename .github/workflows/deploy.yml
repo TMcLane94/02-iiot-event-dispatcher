@@ -1,0 +1,54 @@
+name: Deploy Smart Factory Event Dispatcher (SAM)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch: # Allows manual runs from the GitHub Actions tab
+
+permissions:
+  id-token: write # Required for GitHub OIDC JWT exchange with AWS STS
+  contents: read  # Required to check out the repository
+
+env:
+  AWS_REGION: us-east-1 # Replace if your stack/secret is in a different region (e.g., us-east-1)
+  STACK_NAME: smart-factory-event-dispatcher
+  SECRET_NAME: smart-factory/alert-webhook
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up AWS SAM CLI
+        uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+
+      - name: Configure AWS Credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Build SAM Application
+        run: sam build --use-container
+
+      - name: Deploy SAM Stack
+        run: |
+          sam deploy \
+            --stack-name ${{ env.STACK_NAME }} \
+            --region ${{ env.AWS_REGION }} \
+            --capabilities CAPABILITY_IAM \
+            --resolve-s3 \
+            --no-confirm-changeset \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides SecretName=${{ env.SECRET_NAME }}
